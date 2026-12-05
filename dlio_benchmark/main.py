@@ -153,6 +153,8 @@ class DLIOBenchmark(object):
         Without this the ack carries `reason=None` and the planner's completion rule (4s.31) can
         never fire on a real run -- it only ever fired in the replay, which synthesises the ack.
         """
+        if knob == "read_threads" and getattr(self, "_rt_pending", None) is not None:
+            return "deferred_epoch_boundary", None
         if knob != "data_source":
             return None, None
         return (getattr(self, "_data_source_reason", None),
@@ -818,6 +820,23 @@ class DLIOBenchmark(object):
         knobs = self.local_comm.bcast(knobs, root=0)
         prefetch_size, read_threads, computation_threads = knobs
 
+        # TF read_threads changes the TFRecordDataset interleave order, so a mid-epoch rebuild that
+        # resumes by positional skip duplicates/omits records (inventory/tfautotune/ORDER-AUDIT.json).
+        # With LIVEFLOW_TF_RT_EPOCH_ONLY=1 a read_threads move is HELD until the next epoch's loader
+        # build; computation_threads and prefetch_size still apply at window boundaries.
+        if os.environ.get("LIVEFLOW_TF_RT_EPOCH_ONLY") == "1" and \
+                getattr(self._cached_loader, "data_loader_type", None) == DataLoaderType.TENSORFLOW:
+            if self._cached_epoch == epoch and self._cached_read_threads is not None:
+                if read_threads != self._cached_read_threads:
+                    self._rt_pending = int(read_threads)
+                    self.logger.output(f"{utcnow()} read_threads deferred to epoch boundary: "
+                                       f"{self._cached_read_threads} -> {read_threads} (epoch={epoch})")
+                    read_threads = self._cached_read_threads
+            elif getattr(self, "_rt_pending", None) is not None:
+                read_threads = self._rt_pending
+                self._rt_pending = None
+                self.logger.output(f"{utcnow()} read_threads applied at epoch boundary: {read_threads} (epoch={epoch})")
+
         self.args.prefetch_size = prefetch_size
         self.args.read_threads = read_threads
         self.args.computation_threads = computation_threads
@@ -872,6 +891,13 @@ class DLIOBenchmark(object):
                     f"{utcnow()} make_loader: epoch={epoch} prefetch={prefetch_size}"
                     f" threads={read_threads} (new)"
                 )
+            # Run-time safety record for the TF pilot reducer (reduce_safety.py): every loader build
+            # with its epoch, the consumed-step prefix it resumes after, and the RT change it carries.
+            self.logger.output(
+                f"{utcnow()} LF_LOADER_BUILD rank={self.my_rank} epoch={epoch} resume_step={resume_batches}"
+                f" rt_old={self._cached_read_threads} rt_new={read_threads}"
+                f" ct={computation_threads} pf={prefetch_size}"
+                f" rt_epoch_only={os.environ.get('LIVEFLOW_TF_RT_EPOCH_ONLY', '0')}")
             loader = self.framework.get_loader(dataset_type=DatasetType.TRAIN, epoch=epoch)
             if getattr(loader, "data_loader_type", None) == DataLoaderType.TENSORFLOW:
                 loader.read(read_threads=read_threads, prefetch_size=prefetch_size,
@@ -1275,6 +1301,8 @@ class DLIOBenchmark(object):
                 self._publish_applied_vector()
                 self.stats.start_train(epoch)
                 steps = self._train(epoch, loader)
+                self.logger.output(f"{utcnow()} LF_EPOCH_STEPS rank={self.my_rank} epoch={epoch} steps={int(steps) - 1}"
+                                   f" expected={getattr(self, '_steps_per_epoch', None)}")
                 self.stats.end_train(epoch, steps)
                 # Record what the reconcile will need if a plan arrives. No policy here: the decision
                 # is the optimizer's and reaches us as a `data_source` knob value off the mailbox.

@@ -22,6 +22,7 @@ from dlio_benchmark.common.enumerations import DataLoaderType, FormatType, Datas
 from dlio_benchmark.data_loader.base_data_loader import BaseDataLoader
 from dlio_benchmark.data_loader.consumer_iterator import traced_consumer_batches
 from dlio_benchmark.reader.reader_factory import ReaderFactory
+from dlio_benchmark.data_loader.tf_reader_adapter import reader_dataset
 from dlio_benchmark.utils.utility import utcnow, Profile, DLIOLogger, dft_ai
 
 import numpy as np
@@ -93,13 +94,13 @@ class TFDataLoader(BaseDataLoader):
             if prefetch_size > 0:
                 self._dataset = self._dataset.prefetch(buffer_size=prefetch_size)
         else:
-            self._dataset = ReaderFactory.get_reader(type=self.format_type,
-                                          dataset_type=self.dataset_type,
-                                          thread_index=-1,
-                                          epoch_number=self.epoch_number).next(
-                                              read_threads=read_threads,
-                                              prefetch_size=prefetch_size,
-                                              resume_batches=resume_batches)
+            reader = ReaderFactory.get_reader(type=self.format_type,
+                                              dataset_type=self.dataset_type,
+                                              thread_index=-1,
+                                              epoch_number=self.epoch_number)
+            self._dataset = reader_dataset(reader, read_threads=read_threads,
+                                           prefetch_size=prefetch_size,
+                                           resume_batches=resume_batches)
 
     @dlp.log
     def next(self):
